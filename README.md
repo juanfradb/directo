@@ -3,11 +3,14 @@
 **Open peer-to-peer local coordination, progressive privacy, and portable Web-of-Trust reputation over Nostr.**  
 Zero intermediaries. Zero platform commissions. Zero account lock-in.
 
+- **Live Zero-Backend Web App (PWA):** https://juanfradb.github.io/directo/
+- **Open Protocol Spec:** [`docs/SPEC.md`](./docs/SPEC.md)
+
 ---
 
 ## Why Directo Exists
 
-Centralized platforms (Uber, Rappi, DoorDash, TaskRabbit, MercadoLibre, Upwork) charge 15–35% rent by trapping four things inside a corporate database:
+Centralized platforms (Uber, Rappi, DoorDash, TaskRabbit, MercadoLibre, Upwork) extract 15–35% rent by trapping four primitives inside a corporate database:
 
 | Primitive | Centralized Platform | Directo (`DOCP-1`) |
 | :--- | :--- | :--- |
@@ -17,7 +20,7 @@ Centralized platforms (Uber, Rappi, DoorDash, TaskRabbit, MercadoLibre, Upwork) 
 | **Settlement** | Mandatory custodial rail | **Payment-agnostic**: cash, bank transfer/alias, Lightning, Cashu, barter |
 | **Reputation** | Locked inside the app forever | **Bilateral countersigned receipts** + client-side **Personalized Web of Trust** + offline **Portable Reputation Passport** |
 
-Directo solves the decentralized **cold-start problem** by working with **2 people on Day 1** (Trusted Circles & sovereign `directo://` invite links) and scaling seamlessly to open citywide geohash coordination.
+Directo breaks the decentralized **cold-start trap** by working with **2 people on Day 1** (scannable QR codes, direct `?peer=<npub>` links, and Trusted Circles) and scaling seamlessly to open citywide geohash coordination.
 
 ---
 
@@ -30,7 +33,7 @@ directo/
 │   ├── core/                # BIP-340 Schnorr, NIP-19, NIP-44 v2, Geohash rings, DOCP-1 events, Web-of-Trust & Passport engine
 │   ├── relay/               # Zero-config sovereign NIP-01/11/40 Nostr relay with JSONL persistence
 │   ├── cli/                 # Terminal client: keygen, relay, live multi-peer demo, invite URIs, offline passport verification
-│   └── web/                 # Zero-backend P2P React/Vite web app (Request, Provide, WoT/Passport, Live Nostr Wire)
+│   └── web/                 # Zero-backend P2P React/Vite PWA (QR invites, GPS coarse geohash, ES/EN, WoT/Passport, Nostr Wire)
 └── tests/                   # End-to-end cryptographic, Sybil-resistance, and live WebSocket relay tests
 ```
 
@@ -72,4 +75,4 @@ See [`docs/SPEC.md`](./docs/SPEC.md) for the complete specification.
 
 ## License
 
-MIT — fork it, run it in your neighborhood, build a driver cooperative on top, own your future.
+MIT — fork it, run a relay in your neighborhood, build a driver cooperative on top, own your future.

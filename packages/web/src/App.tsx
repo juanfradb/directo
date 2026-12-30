@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   buildDirectoInviteUri,
   computeWebOfTrust,
@@ -9,6 +10,7 @@ import {
   createProviderProfileEvent,
   createReceiptEvent,
   createVouchEvent,
+  decodeNpub,
   decryptAcceptance,
   decryptCoordinationMessage,
   DOCP_KINDS,
@@ -41,13 +43,60 @@ import {
 } from '@directo/core';
 
 type TabId = 'request' | 'provide' | 'wot' | 'wire';
+type Lang = 'es' | 'en';
 
 const ALL_PAYMENTS: PaymentMethod[] = ['cash', 'bank_transfer', 'lightning', 'cashu', 'barter'];
 const ALL_CATEGORIES: ServiceCategory[] = ['ride', 'delivery', 'trade', 'errand', 'custom'];
 
-const DEFAULT_RELAY = 'ws://127.0.0.1:7777';
+const LOCAL_RELAY = 'ws://127.0.0.1:7777';
+const PUBLIC_RELAYS = ['wss://nos.lol', 'wss://relay.damus.io', 'wss://relay.primal.net'];
+
 const STORAGE_KEY_PRIMARY = 'directo_keypair_primary_v1';
 const STORAGE_KEY_SECONDARY = 'directo_keypair_secondary_v1';
+
+const COPY = {
+  en: {
+    subtitle: 'Zero-intermediary local coordination, NIP-44 progressive privacy & portable Web-of-Trust reputation.',
+    tabRequest: '1. Request',
+    tabProvide: '2. Provide',
+    tabWot: '3. Circle & Passport',
+    tabWire: '4. Nostr Wire',
+    seedDemo: 'Seed Live Demo',
+    useGps: 'Use GPS (local only)',
+    copyInvite: 'Copy Shareable Link',
+    vouchInvited: 'Vouch into My Trusted Circle',
+    dismiss: 'Dismiss',
+    addPublicRelays: 'Add Public Nostr Relays',
+    broadcastIntent: 'Broadcast Sovereign Intent (Coarse Privacy)',
+    broadcastBtn: 'Sign & Broadcast Intent (Kind 38401)',
+    activeIntents: 'Active Intents & Competing Offers',
+    acceptBtn: 'Accept & Reveal Exact Pickup (NIP-44)',
+  },
+  es: {
+    subtitle: 'Coordinación local sin intermediarios, privacidad progresiva NIP-44 y reputación portable Web-of-Trust.',
+    tabRequest: '1. Pedir',
+    tabProvide: '2. Ofrecer',
+    tabWot: '3. Círculo y Pasaporte',
+    tabWire: '4. Red Nostr',
+    seedDemo: 'Demo en Vivo',
+    useGps: 'Usar GPS (solo local)',
+    copyInvite: 'Copiar Link Directo',
+    vouchInvited: 'Recomendar en mi Círculo',
+    dismiss: 'Cerrar',
+    addPublicRelays: 'Sumar Relays Nostr Públicos',
+    broadcastIntent: 'Publicar Pedido Soberano (Privacidad Progresiva)',
+    broadcastBtn: 'Firmar y Publicar Pedido (Kind 38401)',
+    activeIntents: 'Pedidos Activos y Ofertas Directas',
+    acceptBtn: 'Aceptar y Revelar Dirección Exacta (NIP-44)',
+  },
+} as const;
+
+function getDefaultRelays(): string[] {
+  if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
+    return [...PUBLIC_RELAYS];
+  }
+  return [LOCAL_RELAY];
+}
 
 function loadOrCreateKeyPair(storageKey: string): KeyPair {
   try {
@@ -74,18 +123,59 @@ function shortKey(pubkeyHex: string): string {
   }
 }
 
+interface IncomingInvite {
+  pubkeyHex: string;
+  npub: string;
+  label?: string;
+  relays: string[];
+}
+
+function parseUrlInvite(): IncomingInvite | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const peer = params.get('peer');
+    if (!peer || !peer.startsWith('npub1')) return null;
+    const pubkeyHex = decodeNpub(peer);
+    return {
+      pubkeyHex,
+      npub: peer,
+      label: params.get('label') ?? undefined,
+      relays: params.getAll('relay').filter((r) => r.startsWith('ws://') || r.startsWith('wss://')),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
+  const [lang, setLang] = useState<Lang>(() =>
+    typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('es') ? 'es' : 'en',
+  );
+  const t = COPY[lang];
+
   const [primaryKey, setPrimaryKey] = useState<KeyPair>(() => loadOrCreateKeyPair(STORAGE_KEY_PRIMARY));
   const [secondaryKey] = useState<KeyPair>(() => loadOrCreateKeyPair(STORAGE_KEY_SECONDARY));
   const [activePersona, setActivePersona] = useState<'primary' | 'secondary'>('primary');
   const keyPair = activePersona === 'primary' ? primaryKey : secondaryKey;
 
+  const [incomingInvite, setIncomingInvite] = useState<IncomingInvite | null>(() => parseUrlInvite());
   const [tab, setTab] = useState<TabId>('request');
-  const [relays, setRelays] = useState<string[]>([DEFAULT_RELAY]);
+  const [relays, setRelays] = useState<string[]>(() => {
+    const base = getDefaultRelays();
+    const inv = parseUrlInvite();
+    if (inv?.relays.length) {
+      return Array.from(new Set([...base, ...inv.relays]));
+    }
+    return base;
+  });
   const [relayInput, setRelayInput] = useState('');
   const [relayStatuses, setRelayStatuses] = useState<Record<string, RelayStatus>>({});
   const [events, setEvents] = useState<Map<string, NostrEvent>>(new Map());
-  const [notice, setNotice] = useState<string>('Connected to local sovereign Nostr relays — 0% platform commission.');
+  const [notice, setNotice] = useState<string>(
+    '0% platform commission — every action is cryptographically signed on your device over open Nostr relays.',
+  );
+  const [qrSvg, setQrSvg] = useState<string>('');
 
   const poolRef = useRef<RelayPool | null>(null);
 
@@ -126,13 +216,37 @@ export default function App() {
   const [passportVerifyResult, setPassportVerifyResult] = useState<string>('');
   const [nsecImport, setNsecImport] = useState('');
 
+  const shareableWebInviteUrl = useMemo(() => {
+    const origin =
+      typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : 'https://directo.local/';
+    const params = new URLSearchParams();
+    params.set('peer', keyPair.npub);
+    if (provName.trim()) params.set('label', provName.trim());
+    for (const r of relays.slice(0, 2)) {
+      params.append('relay', r);
+    }
+    return `${origin}?${params.toString()}`;
+  }, [keyPair.npub, provName, relays]);
+
+  // Generate scannable QR code SVG locally (zero external API!)
+  useEffect(() => {
+    QRCode.toString(shareableWebInviteUrl, {
+      type: 'svg',
+      margin: 1,
+      width: 176,
+      color: { dark: '#e8eef6', light: '#0b0f14' },
+    })
+      .then(setQrSvg)
+      .catch(() => setQrSvg(''));
+  }, [shareableWebInviteUrl]);
+
   // Connect RelayPool
   useEffect(() => {
     const pool = new RelayPool(relays);
     poolRef.current = pool;
     const unsubStatus = pool.onStatusChange((st) => setRelayStatuses(st));
     const unsubEvents = pool.subscribe(
-      [{ '#t': [DOCP_PROTOCOL_TAG] }],
+      [{ '#t': [DOCP_PROTOCOL_TAG], limit: 250 }],
       (ev) => {
         setEvents((prev) => {
           if (prev.has(ev.id)) return prev;
@@ -152,7 +266,6 @@ export default function App() {
 
   const allEvents = useMemo(() => Array.from(events.values()).sort((a, b) => b.created_at - a.created_at), [events]);
 
-  // Derived protocol views
   const profiles = useMemo(() => {
     const map = new Map<string, ProviderProfile>();
     for (const ev of allEvents) {
@@ -235,6 +348,21 @@ export default function App() {
 
   function togglePayment(list: PaymentMethod[], setter: (v: PaymentMethod[]) => void, pm: PaymentMethod) {
     setter(list.includes(pm) ? list.filter((x) => x !== pm) : [...list, pm]);
+  }
+
+  function handleUseGps() {
+    if (!navigator.geolocation) {
+      setNotice('Geolocation unavailable in this browser.');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setReqLat(pos.coords.latitude.toFixed(4));
+        setReqLng(pos.coords.longitude.toFixed(4));
+        setNotice('Coordinates updated locally — only the coarse 5-char geohash is ever broadcast publicly.');
+      },
+      (err) => setNotice(`GPS permission declined or unavailable: ${err.message}`),
+    );
   }
 
   async function handlePublishIntent(e: React.FormEvent) {
@@ -374,6 +502,21 @@ export default function App() {
     await publishEvent(ev, `Published Circle Vouch for ${shortKey(targetHex)}`);
   }
 
+  async function handleVouchIncomingInvite() {
+    if (!incomingInvite) return;
+    const ev = createVouchEvent(
+      {
+        targetPubkey: incomingInvite.pubkeyHex,
+        relation: 'direct_client',
+        weight: 0.95,
+        note: `Added via direct QR/link invite${incomingInvite.label ? ` (${incomingInvite.label})` : ''}`,
+      },
+      keyPair.privateKeyHex,
+    );
+    await publishEvent(ev, `Added ${incomingInvite.label ?? shortKey(incomingInvite.pubkeyHex)} to your Trusted Circle`);
+    setIncomingInvite(null);
+  }
+
   async function handleSeedNeighborhoodDemo() {
     const friend = generateKeyPair();
     const honestDriver = generateKeyPair();
@@ -382,7 +525,6 @@ export default function App() {
 
     const batch: NostrEvent[] = [];
 
-    // 1. Primary user vouches for Friend, Friend vouches for Honest Driver
     batch.push(
       createVouchEvent(
         { targetPubkey: friend.publicKeyHex, relation: 'friend', weight: 1.0, note: 'Vecina del barrio' },
@@ -419,7 +561,6 @@ export default function App() {
       ),
     );
 
-    // 2. Friend + Honest Driver have a real verified bilateral receipt
     batch.push(
       createReceiptEvent(
         {
@@ -456,7 +597,6 @@ export default function App() {
       ),
     );
 
-    // 3. Sybil scammer manufactures 4 fake 5-star bilateral receipts with sockpuppets
     for (let i = 0; i < sybilSocks.length; i++) {
       const sock = sybilSocks[i];
       batch.push(
@@ -494,7 +634,6 @@ export default function App() {
       );
     }
 
-    // 4. Create an intent from Primary + competing offers from Honest Driver & Sybil Scammer
     const demoIntentEv = createIntentEvent(
       {
         category: 'ride',
@@ -589,7 +728,7 @@ export default function App() {
           <h1>
             ⚡ DIRECTO <span className="pill accent">DOCP-1 · Nostr</span>
           </h1>
-          <p>Zero-intermediary local coordination, NIP-44 progressive privacy &amp; portable Web-of-Trust reputation.</p>
+          <p>{t.subtitle}</p>
         </div>
 
         <div className="pill-row">
@@ -601,38 +740,68 @@ export default function App() {
           </span>
           <button
             className="btn secondary"
+            onClick={() => setLang(lang === 'es' ? 'en' : 'es')}
+            title="Switch language"
+          >
+            {lang.toUpperCase()}
+          </button>
+          <button
+            className="btn secondary"
             onClick={() => setActivePersona(activePersona === 'primary' ? 'secondary' : 'primary')}
             title="Switch between two local cryptographic personas to test live peer-to-peer coordination"
           >
             Persona: {activePersona === 'primary' ? 'Rider (A)' : 'Provider (B)'}
           </button>
           <button className="btn green" onClick={handleSeedNeighborhoodDemo}>
-            Seed Live Demo
+            {t.seedDemo}
           </button>
         </div>
       </header>
+
+      {incomingInvite && (
+        <div className="banner row-between">
+          <div>
+            <strong>🤝 Direct Peer Invite Detected:</strong>{' '}
+            {incomingInvite.label ? `${incomingInvite.label} ` : ''}
+            <code className="mono">{shortKey(incomingInvite.pubkeyHex)}</code>
+          </div>
+          <div className="pill-row">
+            <button className="btn green" onClick={handleVouchIncomingInvite}>
+              {t.vouchInvited}
+            </button>
+            <button className="btn secondary" onClick={() => setIncomingInvite(null)}>
+              {t.dismiss}
+            </button>
+          </div>
+        </div>
+      )}
 
       {notice && <div className="banner">{notice}</div>}
 
       <nav className="tabs">
         <button className={`tab-btn ${tab === 'request' ? 'active' : ''}`} onClick={() => setTab('request')}>
-          1. Request Service / Ride ({intents.length})
+          {t.tabRequest} ({intents.length})
         </button>
         <button className={`tab-btn ${tab === 'provide' ? 'active' : ''}`} onClick={() => setTab('provide')}>
-          2. Provide / Drive ({profiles.size} online)
+          {t.tabProvide} ({profiles.size} online)
         </button>
         <button className={`tab-btn ${tab === 'wot' ? 'active' : ''}`} onClick={() => setTab('wot')}>
-          3. Web of Trust &amp; Passport ({wot.bilateralReceipts.length} bilateral)
+          {t.tabWot} ({wot.bilateralReceipts.length} bilateral)
         </button>
         <button className={`tab-btn ${tab === 'wire' ? 'active' : ''}`} onClick={() => setTab('wire')}>
-          4. Live Nostr Wire ({allEvents.length} events)
+          {t.tabWire} ({allEvents.length})
         </button>
       </nav>
 
       {tab === 'request' && (
         <div className="grid-2">
           <section className="card">
-            <h2>Broadcast Sovereign Intent (Coarse Privacy)</h2>
+            <div className="row-between" style={{ marginBottom: 8 }}>
+              <h2 style={{ margin: 0 }}>{t.broadcastIntent}</h2>
+              <button type="button" className="btn secondary" onClick={handleUseGps}>
+                📍 {t.useGps}
+              </button>
+            </div>
             <p className="muted">
               Only the coarse geohash (<code className="mono">{computedGeohash}</code>, ~4.9km) is broadcast publicly. Your
               exact pickup address is <strong>NIP-44 v2 encrypted</strong> strictly to the provider you accept.
@@ -677,11 +846,11 @@ export default function App() {
               </div>
               <div className="form-row">
                 <label>
-                  Latitude (for coarse geohash)
+                  Latitude (coarse geohash)
                   <input value={reqLat} onChange={(e) => setReqLat(e.target.value)} />
                 </label>
                 <label>
-                  Longitude (for coarse geohash)
+                  Longitude (coarse geohash)
                   <input value={reqLng} onChange={(e) => setReqLng(e.target.value)} />
                 </label>
               </div>
@@ -713,17 +882,17 @@ export default function App() {
                 </div>
               </div>
               <button type="submit" className="btn">
-                Sign &amp; Broadcast Intent (Kind 38401)
+                {t.broadcastBtn}
               </button>
             </form>
           </section>
 
           <section className="card">
-            <h2>Active Intents &amp; Competing Offers</h2>
+            <h2>{t.activeIntents}</h2>
             <div className="item-list">
               {intents.length === 0 && (
                 <p className="muted">
-                  No intents yet. Publish one on the left or click <strong>Seed Live Demo</strong> above!
+                  No intents yet. Publish one on the left or click <strong>{t.seedDemo}</strong> above!
                 </p>
               )}
               {intents.map((intent) => {
@@ -867,7 +1036,7 @@ export default function App() {
                             {intent.requesterPubkey === keyPair.publicKeyHex && !accepted && (
                               <div style={{ marginTop: 8 }}>
                                 <button className="btn" onClick={() => handleAcceptOffer(intent, offer)}>
-                                  Accept &amp; Reveal Exact Pickup (NIP-44)
+                                  {t.acceptBtn}
                                 </button>
                               </div>
                             )}
@@ -888,8 +1057,8 @@ export default function App() {
           <section className="card">
             <h2>Your Sovereign Provider Profile (0% Cut)</h2>
             <p className="muted">
-              Switch to <strong>Persona: Provider (B)</strong> in the top bar (or open a second browser tab) to make live
-              offers to your own intents over the real WebSocket relay!
+              Switch to <strong>Persona: Provider (B)</strong> in the top bar (or open a second device/tab) to quote live
+              over real Nostr WebSocket relays!
             </p>
             <form className="form-grid" onSubmit={handlePublishProfile}>
               <label>
@@ -997,12 +1166,41 @@ export default function App() {
       {tab === 'wot' && (
         <div className="grid-2">
           <section className="card">
-            <h2>Your Sovereign Identity &amp; Trusted Circle</h2>
+            <h2>Your Sovereign Identity &amp; Scannable QR Invite</h2>
             <div className="item-box" style={{ marginBottom: 12 }}>
-              <div className="muted">Your Invite URI (share via QR or link to eliminate cold start):</div>
-              <code className="mono" style={{ fontSize: '0.75rem', wordBreak: 'break-all' }}>
-                {buildDirectoInviteUri(keyPair.publicKeyHex, relays)}
-              </code>
+              <div className="row-between" style={{ alignItems: 'flex-start' }}>
+                <div style={{ flex: 1, minWidth: 200 }}>
+                  <div className="muted" style={{ marginBottom: 6 }}>
+                    Show this QR code to a rider/client to break free from platforms on Day 1:
+                  </div>
+                  <div className="pill-row" style={{ marginBottom: 8 }}>
+                    <button
+                      className="btn"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(shareableWebInviteUrl).catch(() => {});
+                        setNotice('Copied shareable invite link to clipboard!');
+                      }}
+                    >
+                      {t.copyInvite}
+                    </button>
+                  </div>
+                  <div className="muted" style={{ fontSize: '0.72rem', wordBreak: 'break-all' }}>
+                    <code className="mono">{buildDirectoInviteUri(keyPair.publicKeyHex, relays)}</code>
+                  </div>
+                </div>
+                {qrSvg && (
+                  <div
+                    style={{
+                      width: 150,
+                      height: 150,
+                      borderRadius: 10,
+                      overflow: 'hidden',
+                      border: '1px solid var(--border)',
+                    }}
+                    dangerouslySetInnerHTML={{ __html: qrSvg }}
+                  />
+                )}
+              </div>
             </div>
 
             <form className="form-grid" onSubmit={handleVouch}>
@@ -1045,9 +1243,25 @@ export default function App() {
 
             <h3>Relays &amp; Key Portability</h3>
             <div className="form-grid">
+              <div className="pill-row">
+                {relays.map((r) => (
+                  <span key={r} className={`pill ${relayStatuses[r] === 'connected' ? 'green' : 'amber'}`}>
+                    {r}{' '}
+                    {relays.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setRelays(relays.filter((x) => x !== r))}
+                        style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0 }}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
               <div className="row-between">
                 <input
-                  placeholder="Add relay (e.g. wss://relay.damus.io)"
+                  placeholder="Add relay (e.g. wss://nos.lol)"
                   value={relayInput}
                   onChange={(e) => setRelayInput(e.target.value)}
                   style={{ flex: 1 }}
@@ -1061,7 +1275,13 @@ export default function App() {
                     }
                   }}
                 >
-                  Add Relay
+                  Add
+                </button>
+                <button
+                  className="btn secondary"
+                  onClick={() => setRelays(Array.from(new Set([...relays, ...PUBLIC_RELAYS])))}
+                >
+                  {t.addPublicRelays}
                 </button>
               </div>
               <div className="row-between">
