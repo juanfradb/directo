@@ -23,6 +23,7 @@ import {
   exportReputationPassport,
   generateKeyPair,
   generatePickupPin,
+  geohashNeighbors,
   keyPairFromNsec,
   keyPairFromPrivateHex,
   parseDirectoInviteUri,
@@ -180,6 +181,8 @@ export default function App() {
   const [relayInput, setRelayInput] = useState('');
   const [relayStatuses, setRelayStatuses] = useState<Record<string, RelayStatus>>({});
   const [events, setEvents] = useState<Map<string, NostrEvent>>(() => loadCachedEvents());
+  const [demoIntentIds, setDemoIntentIds] = useState<Set<string>>(() => new Set());
+  const [nearbyOnly, setNearbyOnly] = useState<boolean>(false);
   const [notice, setNotice] = useState<string>(
     '0% platform commission — every action is cryptographically signed on your device over open Nostr relays.',
   );
@@ -327,7 +330,21 @@ export default function App() {
     return map;
   }, [allEvents]);
 
+  const numericLat = Number(reqLat);
+  const numericLng = Number(reqLng);
+  const computedGeohash = useMemo(() => {
+    if (!Number.isFinite(numericLat) || !Number.isFinite(numericLng)) return '69y7n';
+    try {
+      return encodeGeohash(numericLat, numericLng, 5);
+    } catch {
+      return '69y7n';
+    }
+  }, [numericLat, numericLng]);
+
+  const nearbyCells = useMemo(() => new Set(geohashNeighbors(computedGeohash)), [computedGeohash]);
+
   const intents = useMemo(() => {
+    const nowSec = Math.floor(Date.now() / 1000);
     const map = new Map<string, CoordinationIntent>();
     for (const ev of allEvents) {
       if (ev.kind !== DOCP_KINDS.INTENT) continue;
@@ -336,8 +353,11 @@ export default function App() {
       const key = `${parsed.requesterPubkey}:${parsed.intentId}`;
       if (!map.has(key)) map.set(key, parsed);
     }
-    return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
-  }, [allEvents]);
+    return Array.from(map.values())
+      .filter((i) => !(i.status === 'open' && i.expiration && i.expiration <= nowSec))
+      .filter((i) => !nearbyOnly || !i.geohash || nearbyCells.has(i.geohash.slice(0, 5)))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }, [allEvents, nearbyOnly, nearbyCells]);
 
   const offers = useMemo(() => {
     const list: ProviderOffer[] = [];
@@ -356,28 +376,26 @@ export default function App() {
     [wot.activeVouches, activePubkeyHex],
   );
 
-  const numericLat = Number(reqLat);
-  const numericLng = Number(reqLng);
-  const computedGeohash = useMemo(() => {
-    if (!Number.isFinite(numericLat) || !Number.isFinite(numericLng)) return '69y7n';
-    try {
-      return encodeGeohash(numericLat, numericLng, 5);
-    } catch {
-      return '69y7n';
-    }
-  }, [numericLat, numericLng]);
-
   async function signAndPublishDraft(draft: Omit<NostrEvent, 'id' | 'sig' | 'pubkey'>, okMsg: string) {
     const ev = await activeSigner.signEvent(draft);
     await publishEvent(ev, okMsg);
   }
 
-  async function publishEvent(ev: NostrEvent, okMsg: string) {
+  const isLocalOnlyRelayPool = useMemo(
+    () => relays.every((r) => r.startsWith('ws://127.0.0.1') || r.startsWith('ws://localhost')),
+    [relays],
+  );
+
+  async function publishEvent(ev: NostrEvent, okMsg: string, localOnly = false) {
     setEvents((prev) => {
       const next = new Map(prev);
       next.set(ev.id, ev);
       return next;
     });
+    if (localOnly) {
+      setNotice(`${okMsg} (local sandbox — 0 events sent to public relays)`);
+      return;
+    }
     const pool = poolRef.current;
     if (!pool) return;
     const res = await pool.publish(ev);
@@ -532,6 +550,7 @@ export default function App() {
   }
 
   async function handleAcceptOffer(intent: CoordinationIntent, offer: ProviderOffer) {
+    const isDemo = demoIntentIds.has(intent.intentId) && !isLocalOnlyRelayPool;
     const pin = generatePickupPin();
     const ev = await createAcceptanceEventAsync(
       {
@@ -546,8 +565,10 @@ export default function App() {
       },
       activeSigner,
     );
-    await publishEvent(ev, `Accepted offer & NIP-44 encrypted pickup (PIN ${pin})`);
-    await handleUpdateIntentStatus(intent, 'matched');
+    await publishEvent(ev, `Accepted offer & NIP-44 encrypted pickup (PIN ${pin})`, isDemo);
+    if (!isDemo) {
+      await handleUpdateIntentStatus(intent, 'matched');
+    }
   }
 
   async function handleSendChat(
@@ -851,11 +872,15 @@ export default function App() {
       ),
     );
 
+    setDemoIntentIds((prev) => new Set(prev).add(parsedDemoIntent.intentId));
+    const localOnly = !isLocalOnlyRelayPool;
     for (const ev of batch) {
-      await publishEvent(ev, 'Seeded live neighborhood scenario');
+      await publishEvent(ev, 'Seeded live neighborhood scenario', localOnly);
     }
     setNotice(
-      `Seeded ${batch.length} signed Nostr events: Honest 2-hop WoT Driver vs 4-sockpuppet Sybil ring.`,
+      localOnly
+        ? `Seeded ${batch.length} locally signed Nostr events (Honest 2-hop WoT Driver vs 4-sockpuppet Sybil ring) — kept out of public relays.`
+        : `Seeded ${batch.length} signed Nostr events onto local relay: Honest 2-hop WoT Driver vs 4-sockpuppet Sybil ring.`,
     );
   }
 
@@ -1060,7 +1085,16 @@ export default function App() {
           </section>
 
           <section className="card">
-            <h2>{t.activeIntents}</h2>
+            <div className="row-between" style={{ marginBottom: 10 }}>
+              <h2 style={{ margin: 0 }}>{t.activeIntents}</h2>
+              <button
+                type="button"
+                className={`chip-toggle ${nearbyOnly ? 'on' : ''}`}
+                onClick={() => setNearbyOnly(!nearbyOnly)}
+              >
+                {nearbyOnly ? `📍 Nearby (${computedGeohash} + 8 cells)` : '🌐 All Zones'}
+              </button>
+            </div>
             <div className="item-list">
               {intents.length === 0 && <p className="muted">{t.noIntents}</p>}
               {intents.map((intent) => {
