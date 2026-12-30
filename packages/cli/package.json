@@ -1,0 +1,20 @@
+{
+  "name": "@directo/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "directo": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@directo/core": "*",
+    "@directo/relay": "*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.13"
+  }
+}
