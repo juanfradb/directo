@@ -5,6 +5,7 @@ Zero intermediaries. Zero platform commissions. Zero account lock-in.
 
 - **Live Zero-Backend Web App (PWA):** https://juanfradb.github.io/directo/
 - **Open Protocol Spec:** [`docs/SPEC.md`](./docs/SPEC.md)
+- **Self-Hosting Guide (Docker / systemd):** [`docs/SELF_HOSTING.md`](./docs/SELF_HOSTING.md)
 
 ---
 

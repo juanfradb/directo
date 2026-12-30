@@ -1,0 +1,20 @@
+[Unit]
+Description=Directo Sovereign Community Nostr Relay (DOCP-1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/directo
+Environment=HOST=127.0.0.1
+Environment=PORT=7777
+Environment=DIRECTO_DATA=/var/lib/directo/relay.jsonl
+ExecStart=/usr/bin/node /opt/directo/packages/relay/dist/bin.js
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/directo
+
+[Install]
+WantedBy=multi-user.target

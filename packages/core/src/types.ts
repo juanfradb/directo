@@ -146,6 +146,9 @@ export interface CoordinationMessagePayload {
   status?: LiveStatus;
   message: string;
   referredPubkey?: string;
+  referredName?: string;
+  paymentRail?: PaymentMethod;
+  paymentHandle?: string;
 }
 
 export interface CoordinationMessage extends CoordinationMessagePayload {

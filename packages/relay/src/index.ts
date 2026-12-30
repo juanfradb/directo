@@ -11,6 +11,8 @@ export interface DirectoRelayOptions {
   name?: string;
   description?: string;
   maxEvents?: number;
+  maxMessageBytes?: number;
+  maxEventsPerMinutePerClient?: number;
 }
 
 interface ClientSub {
@@ -54,6 +56,7 @@ export class DirectoRelay {
   private readonly events = new Map<string, NostrEvent>();
   private readonly addressableIndex = new Map<string, string>(); // key -> eventId
   private readonly clients = new Map<WebSocket, Map<string, ClientSub>>();
+  private readonly clientRates = new Map<WebSocket, { windowStartMs: number; count: number }>();
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private boundPort = 0;
@@ -68,6 +71,8 @@ export class DirectoRelay {
         options.description ??
         'Zero-intermediary NIP-01 Nostr relay supporting DOCP-1 peer-to-peer local coordination & portable reputation.',
       maxEvents: options.maxEvents ?? 20000,
+      maxMessageBytes: options.maxMessageBytes ?? 65536,
+      maxEventsPerMinutePerClient: options.maxEventsPerMinutePerClient ?? 120,
     };
     this.loadFromDisk();
   }
@@ -215,17 +220,24 @@ export class DirectoRelay {
       res.end(`${this.options.name}\nConnect via WebSocket (NIP-01 / DOCP-1): ${this.url}\n`);
     });
 
-    this.wss = new WebSocketServer({ server: this.server });
+    this.wss = new WebSocketServer({ server: this.server, maxPayload: this.options.maxMessageBytes });
     this.wss.on('connection', (ws) => {
       const subs = new Map<string, ClientSub>();
       this.clients.set(ws, subs);
+      this.clientRates.set(ws, { windowStartMs: Date.now(), count: 0 });
 
       ws.on('message', (raw) => {
-        this.handleClientMessage(ws, subs, raw.toString());
+        const text = raw.toString();
+        if (Buffer.byteLength(text, 'utf8') > this.options.maxMessageBytes) {
+          this.send(ws, ['NOTICE', 'message exceeds max size limit']);
+          return;
+        }
+        this.handleClientMessage(ws, subs, text);
       });
 
       ws.on('close', () => {
         this.clients.delete(ws);
+        this.clientRates.delete(ws);
       });
     });
 
@@ -265,6 +277,19 @@ export class DirectoRelay {
         this.send(ws, ['NOTICE', 'missing event']);
         return;
       }
+      const nowMs = Date.now();
+      const rate = this.clientRates.get(ws) ?? { windowStartMs: nowMs, count: 0 };
+      if (nowMs - rate.windowStartMs >= 60_000) {
+        rate.windowStartMs = nowMs;
+        rate.count = 0;
+      }
+      if (rate.count >= this.options.maxEventsPerMinutePerClient) {
+        this.send(ws, ['OK', event.id, false, 'rate-limited: too many events per minute']);
+        return;
+      }
+      rate.count += 1;
+      this.clientRates.set(ws, rate);
+
       if (!verifyEvent(event)) {
         this.send(ws, ['OK', event.id, false, 'invalid: event signature verification failed']);
         return;

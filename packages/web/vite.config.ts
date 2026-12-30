@@ -10,6 +10,17 @@ export default defineConfig({
       '@directo/core': path.resolve(__dirname, '../core/src/index.ts'),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          leaflet: ['leaflet'],
+          crypto: ['@noble/curves', '@noble/hashes', '@noble/ciphers', '@scure/base'],
+          react: ['react', 'react-dom'],
+        },
+      },
+    },
+  },
   server: {
     host: '127.0.0.1',
     port: 4173,

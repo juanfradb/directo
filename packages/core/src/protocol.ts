@@ -502,6 +502,140 @@ export function parseVouch(event: NostrEvent): CircleVouch | null {
   }
 }
 
+export function createIntentStatusUpdateEvent(
+  intent: CoordinationIntent,
+  newStatus: IntentStatus,
+  privateKeyHex: string,
+  createdAt = nowSec(),
+): NostrEvent {
+  return createIntentEvent(
+    {
+      intentId: intent.intentId,
+      category: intent.category,
+      geohash: intent.geohash,
+      title: intent.title,
+      description: intent.description,
+      coarseOrigin: intent.coarseOrigin,
+      coarseDestination: intent.coarseDestination,
+      estimatedDistanceKm: intent.estimatedDistanceKm,
+      suggestedAmount: intent.suggestedAmount,
+      currency: intent.currency,
+      paymentMethods: intent.paymentMethods,
+      tier: intent.tier,
+      status: newStatus,
+      targetProviders: intent.targetProviders,
+      expiresInSeconds:
+        intent.expiration && intent.expiration > createdAt ? intent.expiration - createdAt : undefined,
+    },
+    privateKeyHex,
+    Math.max(createdAt, intent.createdAt + 1),
+  );
+}
+
+// --- Async Signer-Aware Builders (NIP-07 + Local Keypair compatible) ---
+
+export async function signEventWithSigner(
+  draft: Omit<import('./types.js').UnsignedNostrEvent, 'pubkey'>,
+  signer: import('./signer.js').DirectoSigner,
+): Promise<NostrEvent> {
+  return signer.signEvent(draft);
+}
+
+export async function createAcceptanceEventAsync(
+  input: AcceptanceDisclosureInput,
+  signer: import('./signer.js').DirectoSigner,
+  createdAt = nowSec(),
+): Promise<NostrEvent> {
+  const tags: string[][] = [
+    ['t', DOCP_PROTOCOL_TAG],
+    ['e', input.offerEventId],
+    ['a', `${DOCP_KINDS.INTENT}:${signer.publicKeyHex}:${input.intentId}`],
+    ['p', input.providerPubkey],
+    ['d_intent', input.intentId],
+  ];
+  const plaintext = JSON.stringify({
+    intentId: input.intentId,
+    offerEventId: input.offerEventId,
+    exactPickup: input.exactPickup,
+    exactDropoff: input.exactDropoff,
+    pickupPin: input.pickupPin,
+    chosenPaymentMethod: input.chosenPaymentMethod,
+    note: input.note ?? '',
+  });
+  const encrypted = await signer.nip44Encrypt(input.providerPubkey, plaintext);
+  return signer.signEvent({ kind: DOCP_KINDS.ACCEPTANCE, created_at: createdAt, tags, content: encrypted });
+}
+
+export async function decryptAcceptanceAsync(
+  event: NostrEvent,
+  signer: import('./signer.js').DirectoSigner,
+): Promise<AcceptanceDisclosure | null> {
+  if (event.kind !== DOCP_KINDS.ACCEPTANCE || !verifyEvent(event)) return null;
+  const providerPubkey = getTagValue(event.tags, 'p');
+  if (!providerPubkey) return null;
+  if (signer.publicKeyHex !== event.pubkey && signer.publicKeyHex !== providerPubkey) {
+    return null;
+  }
+  const counterparty = signer.publicKeyHex === event.pubkey ? providerPubkey : event.pubkey;
+  try {
+    const plaintext = await signer.nip44Decrypt(counterparty, event.content);
+    const body = JSON.parse(plaintext) as Record<string, unknown>;
+    return {
+      acceptanceEventId: event.id,
+      requesterPubkey: event.pubkey,
+      providerPubkey,
+      createdAt: event.created_at,
+      intentId: String(body.intentId ?? getTagValue(event.tags, 'd_intent') ?? ''),
+      offerEventId: String(body.offerEventId ?? getTagValue(event.tags, 'e') ?? ''),
+      exactPickup: body.exactPickup as AcceptanceDisclosure['exactPickup'],
+      exactDropoff: body.exactDropoff as AcceptanceDisclosure['exactDropoff'],
+      pickupPin: String(body.pickupPin ?? ''),
+      chosenPaymentMethod: body.chosenPaymentMethod as PaymentMethod,
+      note: body.note ? String(body.note) : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function createCoordinationMessageEventAsync(
+  payload: CoordinationMessagePayload,
+  recipientPubkey: string,
+  signer: import('./signer.js').DirectoSigner,
+  createdAt = nowSec(),
+): Promise<NostrEvent> {
+  const tags: string[][] = [
+    ['t', DOCP_PROTOCOL_TAG],
+    ['d_intent', payload.intentId],
+    ['p', recipientPubkey],
+  ];
+  const encrypted = await signer.nip44Encrypt(recipientPubkey, JSON.stringify(payload));
+  return signer.signEvent({ kind: DOCP_KINDS.COORDINATION_MSG, created_at: createdAt, tags, content: encrypted });
+}
+
+export async function decryptCoordinationMessageAsync(
+  event: NostrEvent,
+  signer: import('./signer.js').DirectoSigner,
+): Promise<CoordinationMessage | null> {
+  if (event.kind !== DOCP_KINDS.COORDINATION_MSG || !verifyEvent(event)) return null;
+  const recipientPubkey = getTagValue(event.tags, 'p');
+  if (!recipientPubkey) return null;
+  if (signer.publicKeyHex !== event.pubkey && signer.publicKeyHex !== recipientPubkey) return null;
+  const counterparty = signer.publicKeyHex === event.pubkey ? recipientPubkey : event.pubkey;
+  try {
+    const body = JSON.parse(await signer.nip44Decrypt(counterparty, event.content)) as CoordinationMessagePayload;
+    return {
+      ...body,
+      eventId: event.id,
+      senderPubkey: event.pubkey,
+      recipientPubkey,
+      createdAt: event.created_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // --- Sovereign Direct Invite URI (directo://peer/<npub>?relay=...) ---
 
 export interface DirectoInvite {

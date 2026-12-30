@@ -3,16 +3,19 @@ import QRCode from 'qrcode';
 import {
   buildDirectoInviteUri,
   computeWebOfTrust,
-  createAcceptanceEvent,
-  createCoordinationMessageEvent,
+  createAcceptanceEventAsync,
+  createCoordinationMessageEventAsync,
   createIntentEvent,
+  createIntentStatusUpdateEvent,
+  createLocalSigner,
+  createNip07Signer,
   createOfferEvent,
   createProviderProfileEvent,
   createReceiptEvent,
   createVouchEvent,
   decodeNpub,
-  decryptAcceptance,
-  decryptCoordinationMessage,
+  decryptAcceptanceAsync,
+  decryptCoordinationMessageAsync,
   DOCP_KINDS,
   DOCP_PROTOCOL_TAG,
   encodeGeohash,
@@ -27,11 +30,14 @@ import {
   parseOffer,
   parseProviderProfile,
   RelayPool,
+  verifyEvent,
   verifyReputationPassport,
   type AcceptanceDisclosure,
   type CoordinationIntent,
   type CoordinationMessage,
+  type DirectoSigner,
   type KeyPair,
+  type Nip07Provider,
   type NostrEvent,
   type PaymentMethod,
   type ProviderOffer,
@@ -41,55 +47,33 @@ import {
   type ServiceCategory,
   type VouchRelation,
 } from '@directo/core';
+import { MapPicker } from './MapPicker';
+import { COPY, type Lang } from './i18n';
+
+declare global {
+  interface Window {
+    nostr?: Nip07Provider;
+  }
+}
 
 type TabId = 'request' | 'provide' | 'wot' | 'wire';
-type Lang = 'es' | 'en';
 
 const ALL_PAYMENTS: PaymentMethod[] = ['cash', 'bank_transfer', 'lightning', 'cashu', 'barter'];
 const ALL_CATEGORIES: ServiceCategory[] = ['ride', 'delivery', 'trade', 'errand', 'custom'];
 
 const LOCAL_RELAY = 'ws://127.0.0.1:7777';
-const PUBLIC_RELAYS = ['wss://nos.lol', 'wss://relay.damus.io', 'wss://relay.primal.net'];
+// Live-verified DOCP-1 compatible public Nostr relays (roundtrip tested)
+const PUBLIC_RELAYS = [
+  'wss://nostr.bitcoiner.social',
+  'wss://relay.primal.net',
+  'wss://nos.lol',
+  'wss://nostr.mom',
+  'wss://relay.damus.io',
+];
 
 const STORAGE_KEY_PRIMARY = 'directo_keypair_primary_v1';
 const STORAGE_KEY_SECONDARY = 'directo_keypair_secondary_v1';
-
-const COPY = {
-  en: {
-    subtitle: 'Zero-intermediary local coordination, NIP-44 progressive privacy & portable Web-of-Trust reputation.',
-    tabRequest: '1. Request',
-    tabProvide: '2. Provide',
-    tabWot: '3. Circle & Passport',
-    tabWire: '4. Nostr Wire',
-    seedDemo: 'Seed Live Demo',
-    useGps: 'Use GPS (local only)',
-    copyInvite: 'Copy Shareable Link',
-    vouchInvited: 'Vouch into My Trusted Circle',
-    dismiss: 'Dismiss',
-    addPublicRelays: 'Add Public Nostr Relays',
-    broadcastIntent: 'Broadcast Sovereign Intent (Coarse Privacy)',
-    broadcastBtn: 'Sign & Broadcast Intent (Kind 38401)',
-    activeIntents: 'Active Intents & Competing Offers',
-    acceptBtn: 'Accept & Reveal Exact Pickup (NIP-44)',
-  },
-  es: {
-    subtitle: 'Coordinación local sin intermediarios, privacidad progresiva NIP-44 y reputación portable Web-of-Trust.',
-    tabRequest: '1. Pedir',
-    tabProvide: '2. Ofrecer',
-    tabWot: '3. Círculo y Pasaporte',
-    tabWire: '4. Red Nostr',
-    seedDemo: 'Demo en Vivo',
-    useGps: 'Usar GPS (solo local)',
-    copyInvite: 'Copiar Link Directo',
-    vouchInvited: 'Recomendar en mi Círculo',
-    dismiss: 'Cerrar',
-    addPublicRelays: 'Sumar Relays Nostr Públicos',
-    broadcastIntent: 'Publicar Pedido Soberano (Privacidad Progresiva)',
-    broadcastBtn: 'Firmar y Publicar Pedido (Kind 38401)',
-    activeIntents: 'Pedidos Activos y Ofertas Directas',
-    acceptBtn: 'Aceptar y Revelar Dirección Exacta (NIP-44)',
-  },
-} as const;
+const STORAGE_KEY_EVENTS = 'directo_cached_events_v1';
 
 function getDefaultRelays(): string[] {
   if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
@@ -112,6 +96,21 @@ function loadOrCreateKeyPair(storageKey: string): KeyPair {
     // ignore
   }
   return fresh;
+}
+
+function loadCachedEvents(): Map<string, NostrEvent> {
+  const map = new Map<string, NostrEvent>();
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_EVENTS);
+    if (!raw) return map;
+    const arr = JSON.parse(raw) as NostrEvent[];
+    for (const ev of arr) {
+      if (verifyEvent(ev)) map.set(ev.id, ev);
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+  return map;
 }
 
 function shortKey(pubkeyHex: string): string {
@@ -157,7 +156,16 @@ export default function App() {
   const [primaryKey, setPrimaryKey] = useState<KeyPair>(() => loadOrCreateKeyPair(STORAGE_KEY_PRIMARY));
   const [secondaryKey] = useState<KeyPair>(() => loadOrCreateKeyPair(STORAGE_KEY_SECONDARY));
   const [activePersona, setActivePersona] = useState<'primary' | 'secondary'>('primary');
-  const keyPair = activePersona === 'primary' ? primaryKey : secondaryKey;
+  const [nip07Signer, setNip07Signer] = useState<DirectoSigner | null>(null);
+  const [showNsec, setShowNsec] = useState(false);
+
+  const localKeyPair = activePersona === 'primary' ? primaryKey : secondaryKey;
+  const activeSigner: DirectoSigner = useMemo(
+    () => (nip07Signer && activePersona === 'primary' ? nip07Signer : createLocalSigner(localKeyPair.privateKeyHex)),
+    [nip07Signer, activePersona, localKeyPair.privateKeyHex],
+  );
+  const activePubkeyHex = activeSigner.publicKeyHex;
+  const activeNpub = useMemo(() => encodeNpub(activePubkeyHex), [activePubkeyHex]);
 
   const [incomingInvite, setIncomingInvite] = useState<IncomingInvite | null>(() => parseUrlInvite());
   const [tab, setTab] = useState<TabId>('request');
@@ -171,11 +179,14 @@ export default function App() {
   });
   const [relayInput, setRelayInput] = useState('');
   const [relayStatuses, setRelayStatuses] = useState<Record<string, RelayStatus>>({});
-  const [events, setEvents] = useState<Map<string, NostrEvent>>(new Map());
+  const [events, setEvents] = useState<Map<string, NostrEvent>>(() => loadCachedEvents());
   const [notice, setNotice] = useState<string>(
     '0% platform commission — every action is cryptographically signed on your device over open Nostr relays.',
   );
   const [qrSvg, setQrSvg] = useState<string>('');
+
+  const [decryptedAcceptances, setDecryptedAcceptances] = useState<Map<string, AcceptanceDisclosure>>(new Map());
+  const [decryptedMessages, setDecryptedMessages] = useState<CoordinationMessage[]>([]);
 
   const poolRef = useRef<RelayPool | null>(null);
 
@@ -201,9 +212,11 @@ export default function App() {
   const [offerAmounts, setOfferAmounts] = useState<Record<string, string>>({});
   const [offerEtas, setOfferEtas] = useState<Record<string, string>>({});
   const [offerNotes, setOfferNotes] = useState<Record<string, string>>({});
+  const [referralTarget, setReferralTarget] = useState<Record<string, string>>({});
 
-  // Chat & receipt state
+  // Chat, payment handle & receipt state
   const [chatText, setChatText] = useState('');
+  const [paymentHandle, setPaymentHandle] = useState('');
   const [receiptRating, setReceiptRating] = useState(5);
   const [receiptReview, setReceiptReview] = useState('Excelente coordinación directa, 0% intermediarios.');
 
@@ -216,19 +229,30 @@ export default function App() {
   const [passportVerifyResult, setPassportVerifyResult] = useState<string>('');
   const [nsecImport, setNsecImport] = useState('');
 
+  // Persist verified events locally for offline-first resilience
+  useEffect(() => {
+    try {
+      const recent = Array.from(events.values())
+        .sort((a, b) => b.created_at - a.created_at)
+        .slice(0, 300);
+      localStorage.setItem(STORAGE_KEY_EVENTS, JSON.stringify(recent));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [events]);
+
   const shareableWebInviteUrl = useMemo(() => {
     const origin =
       typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : 'https://directo.local/';
     const params = new URLSearchParams();
-    params.set('peer', keyPair.npub);
+    params.set('peer', activeNpub);
     if (provName.trim()) params.set('label', provName.trim());
     for (const r of relays.slice(0, 2)) {
       params.append('relay', r);
     }
     return `${origin}?${params.toString()}`;
-  }, [keyPair.npub, provName, relays]);
+  }, [activeNpub, provName, relays]);
 
-  // Generate scannable QR code SVG locally (zero external API!)
   useEffect(() => {
     QRCode.toString(shareableWebInviteUrl, {
       type: 'svg',
@@ -240,7 +264,6 @@ export default function App() {
       .catch(() => setQrSvg(''));
   }, [shareableWebInviteUrl]);
 
-  // Connect RelayPool
   useEffect(() => {
     const pool = new RelayPool(relays);
     poolRef.current = pool;
@@ -265,6 +288,34 @@ export default function App() {
   }, [relays]);
 
   const allEvents = useMemo(() => Array.from(events.values()).sort((a, b) => b.created_at - a.created_at), [events]);
+
+  // Async NIP-44 decryption (supports both local keypair and NIP-07 browser extensions)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const accMap = new Map<string, AcceptanceDisclosure>();
+      const msgs: CoordinationMessage[] = [];
+      for (const ev of allEvents) {
+        if (ev.kind === DOCP_KINDS.ACCEPTANCE) {
+          const dec = await decryptAcceptanceAsync(ev, activeSigner);
+          if (dec && !accMap.has(dec.intentId)) {
+            accMap.set(dec.intentId, dec);
+          }
+        } else if (ev.kind === DOCP_KINDS.COORDINATION_MSG) {
+          const msg = await decryptCoordinationMessageAsync(ev, activeSigner);
+          if (msg) msgs.push(msg);
+        }
+      }
+      if (!cancelled) {
+        msgs.sort((a, b) => a.createdAt - b.createdAt);
+        setDecryptedAcceptances(accMap);
+        setDecryptedMessages(msgs);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [allEvents, activeSigner]);
 
   const profiles = useMemo(() => {
     const map = new Map<string, ProviderProfile>();
@@ -298,40 +349,28 @@ export default function App() {
     return list.sort((a, b) => b.createdAt - a.createdAt);
   }, [allEvents]);
 
-  const decryptedAcceptances = useMemo(() => {
-    const map = new Map<string, AcceptanceDisclosure>();
-    for (const ev of allEvents) {
-      if (ev.kind !== DOCP_KINDS.ACCEPTANCE) continue;
-      const dec = decryptAcceptance(ev, keyPair.privateKeyHex, keyPair.publicKeyHex);
-      if (dec && !map.has(dec.intentId)) {
-        map.set(dec.intentId, dec);
-      }
-    }
-    return map;
-  }, [allEvents, keyPair]);
+  const wot = useMemo(() => computeWebOfTrust(activePubkeyHex, allEvents), [activePubkeyHex, allEvents]);
 
-  const decryptedMessages = useMemo(() => {
-    const list: CoordinationMessage[] = [];
-    for (const ev of allEvents) {
-      if (ev.kind !== DOCP_KINDS.COORDINATION_MSG) continue;
-      const msg = decryptCoordinationMessage(ev, keyPair.privateKeyHex, keyPair.publicKeyHex);
-      if (msg) list.push(msg);
-    }
-    return list.sort((a, b) => a.createdAt - b.createdAt);
-  }, [allEvents, keyPair]);
+  const myDirectCircle = useMemo(
+    () => wot.activeVouches.filter((v) => v.voucherPubkey === activePubkeyHex && !v.revoked),
+    [wot.activeVouches, activePubkeyHex],
+  );
 
-  const wot = useMemo(() => computeWebOfTrust(keyPair.publicKeyHex, allEvents), [keyPair.publicKeyHex, allEvents]);
-
+  const numericLat = Number(reqLat);
+  const numericLng = Number(reqLng);
   const computedGeohash = useMemo(() => {
-    const lat = Number(reqLat);
-    const lng = Number(reqLng);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return '69y7p';
+    if (!Number.isFinite(numericLat) || !Number.isFinite(numericLng)) return '69y7n';
     try {
-      return encodeGeohash(lat, lng, 5);
+      return encodeGeohash(numericLat, numericLng, 5);
     } catch {
-      return '69y7p';
+      return '69y7n';
     }
-  }, [reqLat, reqLng]);
+  }, [numericLat, numericLng]);
+
+  async function signAndPublishDraft(draft: Omit<NostrEvent, 'id' | 'sig' | 'pubkey'>, okMsg: string) {
+    const ev = await activeSigner.signEvent(draft);
+    await publishEvent(ev, okMsg);
+  }
 
   async function publishEvent(ev: NostrEvent, okMsg: string) {
     setEvents((prev) => {
@@ -357,17 +396,53 @@ export default function App() {
     }
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        setReqLat(pos.coords.latitude.toFixed(4));
-        setReqLng(pos.coords.longitude.toFixed(4));
-        setNotice('Coordinates updated locally — only the coarse 5-char geohash is ever broadcast publicly.');
+        setReqLat(pos.coords.latitude.toFixed(5));
+        setReqLng(pos.coords.longitude.toFixed(5));
+        setNotice('GPS updated locally — only the coarse 5-char geohash is ever broadcast publicly.');
       },
-      (err) => setNotice(`GPS permission declined or unavailable: ${err.message}`),
+      (err) => setNotice(`GPS unavailable: ${err.message}`),
     );
+  }
+
+  async function handleConnectNip07() {
+    if (!window.nostr) {
+      setNotice('No NIP-07 extension detected (install Alby, nos2x, or Amber). Using local sovereign keypair.');
+      return;
+    }
+    try {
+      const signer = await createNip07Signer(window.nostr);
+      setNip07Signer(signer);
+      setActivePersona('primary');
+      setNotice(`Connected NIP-07 hardware/extension signer: ${shortKey(signer.publicKeyHex)}`);
+    } catch (err) {
+      setNotice(`NIP-07 connection failed: ${String(err)}`);
+    }
+  }
+
+  function handleDownloadKeyBackup() {
+    const payload = JSON.stringify(
+      {
+        warning: 'Keep your nsec private. Anyone with this key controls your sovereign Directo/Nostr identity.',
+        npub: localKeyPair.npub,
+        nsec: localKeyPair.nsec,
+        publicKeyHex: localKeyPair.publicKeyHex,
+      },
+      null,
+      2,
+    );
+    const blob = new Blob([payload], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `directo-key-backup-${localKeyPair.npub.slice(0, 12)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setNotice('Downloaded local sovereign key backup JSON.');
   }
 
   async function handlePublishIntent(e: React.FormEvent) {
     e.preventDefault();
-    const ev = createIntentEvent(
+    const draft = createIntentEvent(
       {
         category: reqCategory,
         geohash: computedGeohash,
@@ -380,14 +455,33 @@ export default function App() {
         paymentMethods: reqPayments.length ? reqPayments : ['cash'],
         expiresInSeconds: 3600,
       },
-      keyPair.privateKeyHex,
+      localKeyPair.privateKeyHex,
     );
-    await publishEvent(ev, `Published intent "${reqTitle}" in coarse geohash ${computedGeohash}`);
+    if (activeSigner.kind === 'nip07') {
+      await signAndPublishDraft(
+        { kind: draft.kind, created_at: draft.created_at, tags: draft.tags, content: draft.content },
+        `Published intent "${reqTitle}" in coarse geohash ${computedGeohash}`,
+      );
+    } else {
+      await publishEvent(draft, `Published intent "${reqTitle}" in coarse geohash ${computedGeohash}`);
+    }
+  }
+
+  async function handleUpdateIntentStatus(intent: CoordinationIntent, status: 'matched' | 'completed' | 'cancelled') {
+    const draft = createIntentStatusUpdateEvent(intent, status, localKeyPair.privateKeyHex);
+    if (activeSigner.kind === 'nip07') {
+      await signAndPublishDraft(
+        { kind: draft.kind, created_at: draft.created_at, tags: draft.tags, content: draft.content },
+        `Updated intent status → ${status}`,
+      );
+    } else {
+      await publishEvent(draft, `Updated intent status → ${status}`);
+    }
   }
 
   async function handlePublishProfile(e: React.FormEvent) {
     e.preventDefault();
-    const ev = createProviderProfileEvent(
+    const draft = createProviderProfileEvent(
       {
         name: provName,
         bio: provBio,
@@ -398,16 +492,23 @@ export default function App() {
         status: 'online',
         baseCurrency: reqCurrency,
       },
-      keyPair.privateKeyHex,
+      localKeyPair.privateKeyHex,
     );
-    await publishEvent(ev, `Broadcast provider profile "${provName}"`);
+    if (activeSigner.kind === 'nip07') {
+      await signAndPublishDraft(
+        { kind: draft.kind, created_at: draft.created_at, tags: draft.tags, content: draft.content },
+        `Broadcast provider profile "${provName}"`,
+      );
+    } else {
+      await publishEvent(draft, `Broadcast provider profile "${provName}"`);
+    }
   }
 
   async function handleSubmitOffer(intent: CoordinationIntent) {
     const amount = Number(offerAmounts[intent.intentId] ?? intent.suggestedAmount ?? 8000);
     const etaMinutes = Number(offerEtas[intent.intentId] ?? 5);
     const note = offerNotes[intent.intentId] ?? 'Listo para salir ahora, sin intermediarios.';
-    const ev = createOfferEvent(
+    const draft = createOfferEvent(
       {
         intentId: intent.intentId,
         intentEventId: intent.eventId,
@@ -418,42 +519,88 @@ export default function App() {
         paymentMethods: provPayments.length ? provPayments : ['cash'],
         note,
       },
-      keyPair.privateKeyHex,
+      localKeyPair.privateKeyHex,
     );
-    await publishEvent(ev, `Sent signed offer (${amount} ${intent.currency}, ETA ${etaMinutes}m)`);
+    if (activeSigner.kind === 'nip07') {
+      await signAndPublishDraft(
+        { kind: draft.kind, created_at: draft.created_at, tags: draft.tags, content: draft.content },
+        `Sent signed offer (${amount} ${intent.currency}, ETA ${etaMinutes}m)`,
+      );
+    } else {
+      await publishEvent(draft, `Sent signed offer (${amount} ${intent.currency}, ETA ${etaMinutes}m)`);
+    }
   }
 
   async function handleAcceptOffer(intent: CoordinationIntent, offer: ProviderOffer) {
     const pin = generatePickupPin();
-    const ev = createAcceptanceEvent(
+    const ev = await createAcceptanceEventAsync(
       {
         intentId: intent.intentId,
         offerEventId: offer.offerEventId,
         providerPubkey: offer.providerPubkey,
-        exactPickup: { address: reqExactPickup, lat: Number(reqLat), lng: Number(reqLng) },
+        exactPickup: { address: reqExactPickup, lat: numericLat, lng: numericLng },
         exactDropoff: reqExactDropoff ? { address: reqExactDropoff } : undefined,
         pickupPin: pin,
         chosenPaymentMethod: offer.paymentMethods[0] ?? 'cash',
         note: 'Exact address encrypted via NIP-44 v2 strictly to your pubkey.',
       },
-      keyPair.privateKeyHex,
-      keyPair.publicKeyHex,
+      activeSigner,
     );
     await publishEvent(ev, `Accepted offer & NIP-44 encrypted pickup (PIN ${pin})`);
+    await handleUpdateIntentStatus(intent, 'matched');
   }
 
-  async function handleSendChat(intentId: string, recipientPubkey: string, status?: 'en_route' | 'arrived' | 'completed') {
-    const text = status ? `Status update: ${status}` : chatText.trim();
+  async function handleSendChat(
+    intentId: string,
+    recipientPubkey: string,
+    opts?: { status?: 'en_route' | 'arrived' | 'completed'; paymentHandleText?: string; referredPubkey?: string },
+  ) {
+    if (opts?.referredPubkey) {
+      const refName = profiles.get(opts.referredPubkey)?.name ?? shortKey(opts.referredPubkey);
+      const ev = await createCoordinationMessageEventAsync(
+        {
+          intentId,
+          kind: 'referral',
+          referredPubkey: opts.referredPubkey,
+          referredName: refName,
+          message: `I'm currently busy, but I vouch for ${refName} from my Trusted Circle.`,
+        },
+        recipientPubkey,
+        activeSigner,
+      );
+      await publishEvent(ev, `Forwarded trusted peer ${refName} to requester`);
+      return;
+    }
+
+    if (opts?.paymentHandleText) {
+      const handle = opts.paymentHandleText.trim();
+      if (!handle) return;
+      const ev = await createCoordinationMessageEventAsync(
+        {
+          intentId,
+          kind: 'payment_info',
+          paymentHandle: handle,
+          message: `Encrypted payment handle: ${handle}`,
+        },
+        recipientPubkey,
+        activeSigner,
+      );
+      setPaymentHandle('');
+      await publishEvent(ev, 'Sent NIP-44 encrypted payment details');
+      return;
+    }
+
+    const text = opts?.status ? `Status update: ${opts.status}` : chatText.trim();
     if (!text) return;
-    const ev = createCoordinationMessageEvent(
+    const ev = await createCoordinationMessageEventAsync(
       {
         intentId,
-        kind: status ? 'status' : 'chat',
-        status,
+        kind: opts?.status ? 'status' : 'chat',
+        status: opts?.status,
         message: text,
       },
       recipientPubkey,
-      keyPair.privateKeyHex,
+      activeSigner,
     );
     setChatText('');
     await publishEvent(ev, 'Sent NIP-44 encrypted message');
@@ -461,7 +608,7 @@ export default function App() {
 
   async function handleSignReceipt(intent: CoordinationIntent, offer: ProviderOffer, role: 'requester' | 'provider') {
     const counterpartyPubkey = role === 'requester' ? offer.providerPubkey : intent.requesterPubkey;
-    const ev = createReceiptEvent(
+    const draft = createReceiptEvent(
       {
         intentId: intent.intentId,
         offerEventId: offer.offerEventId,
@@ -475,10 +622,20 @@ export default function App() {
         tags: ['punctual', 'fair_price', 'direct'],
         review: receiptReview,
       },
-      keyPair.privateKeyHex,
-      keyPair.publicKeyHex,
+      localKeyPair.privateKeyHex,
+      activePubkeyHex,
     );
-    await publishEvent(ev, `Signed portable completion receipt (${role}, ${receiptRating}★)`);
+    if (activeSigner.kind === 'nip07') {
+      await signAndPublishDraft(
+        { kind: draft.kind, created_at: draft.created_at, tags: draft.tags, content: draft.content },
+        `Signed portable completion receipt (${role}, ${receiptRating}★)`,
+      );
+    } else {
+      await publishEvent(draft, `Signed portable completion receipt (${role}, ${receiptRating}★)`);
+    }
+    if (role === 'requester') {
+      await handleUpdateIntentStatus(intent, 'completed');
+    }
   }
 
   async function handleVouch(e: React.FormEvent) {
@@ -489,31 +646,45 @@ export default function App() {
       setNotice('Invalid npub, hex pubkey, or directo:// invite URI');
       return;
     }
-    const ev = createVouchEvent(
+    const draft = createVouchEvent(
       {
         targetPubkey: targetHex,
         relation: vouchRelation,
         weight: Number(vouchWeight) || 0.9,
         note: vouchNote,
       },
-      keyPair.privateKeyHex,
+      localKeyPair.privateKeyHex,
     );
     setVouchInput('');
-    await publishEvent(ev, `Published Circle Vouch for ${shortKey(targetHex)}`);
+    if (activeSigner.kind === 'nip07') {
+      await signAndPublishDraft(
+        { kind: draft.kind, created_at: draft.created_at, tags: draft.tags, content: draft.content },
+        `Published Circle Vouch for ${shortKey(targetHex)}`,
+      );
+    } else {
+      await publishEvent(draft, `Published Circle Vouch for ${shortKey(targetHex)}`);
+    }
   }
 
   async function handleVouchIncomingInvite() {
     if (!incomingInvite) return;
-    const ev = createVouchEvent(
+    const draft = createVouchEvent(
       {
         targetPubkey: incomingInvite.pubkeyHex,
         relation: 'direct_client',
         weight: 0.95,
         note: `Added via direct QR/link invite${incomingInvite.label ? ` (${incomingInvite.label})` : ''}`,
       },
-      keyPair.privateKeyHex,
+      localKeyPair.privateKeyHex,
     );
-    await publishEvent(ev, `Added ${incomingInvite.label ?? shortKey(incomingInvite.pubkeyHex)} to your Trusted Circle`);
+    if (activeSigner.kind === 'nip07') {
+      await signAndPublishDraft(
+        { kind: draft.kind, created_at: draft.created_at, tags: draft.tags, content: draft.content },
+        `Added ${incomingInvite.label ?? shortKey(incomingInvite.pubkeyHex)} to your Trusted Circle`,
+      );
+    } else {
+      await publishEvent(draft, `Added ${incomingInvite.label ?? shortKey(incomingInvite.pubkeyHex)} to your Trusted Circle`);
+    }
     setIncomingInvite(null);
   }
 
@@ -684,12 +855,12 @@ export default function App() {
       await publishEvent(ev, 'Seeded live neighborhood scenario');
     }
     setNotice(
-      `Seeded ${batch.length} signed Nostr events: Honest 2-hop WoT Driver vs 4-sockpuppet Sybil ring. Inspect offers below!`,
+      `Seeded ${batch.length} signed Nostr events: Honest 2-hop WoT Driver vs 4-sockpuppet Sybil ring.`,
     );
   }
 
   function handleExportPassport() {
-    const passport = exportReputationPassport(keyPair.publicKeyHex, allEvents);
+    const passport = exportReputationPassport(activePubkeyHex, allEvents);
     const json = JSON.stringify(passport, null, 2);
     setPassportInput(json);
     navigator.clipboard?.writeText(json).catch(() => {});
@@ -711,6 +882,7 @@ export default function App() {
       const kp = keyPairFromNsec(nsecImport.trim());
       localStorage.setItem(STORAGE_KEY_PRIMARY, kp.privateKeyHex);
       setPrimaryKey(kp);
+      setNip07Signer(null);
       setActivePersona('primary');
       setNsecImport('');
       setNotice(`Imported sovereign identity ${shortKey(kp.publicKeyHex)}`);
@@ -735,8 +907,9 @@ export default function App() {
           <span className={`pill ${connectedCount > 0 ? 'green' : 'amber'}`}>
             ● {connectedCount}/{relays.length} Relay{relays.length === 1 ? '' : 's'}
           </span>
-          <span className="pill purple mono" title={keyPair.npub}>
-            Key: {shortKey(keyPair.publicKeyHex)}
+          <span className="pill purple mono" title={activeNpub}>
+            {activeSigner.kind === 'nip07' ? 'NIP-07: ' : 'Key: '}
+            {shortKey(activePubkeyHex)}
           </span>
           <button
             className="btn secondary"
@@ -748,7 +921,6 @@ export default function App() {
           <button
             className="btn secondary"
             onClick={() => setActivePersona(activePersona === 'primary' ? 'secondary' : 'primary')}
-            title="Switch between two local cryptographic personas to test live peer-to-peer coordination"
           >
             Persona: {activePersona === 'primary' ? 'Rider (A)' : 'Provider (B)'}
           </button>
@@ -761,8 +933,7 @@ export default function App() {
       {incomingInvite && (
         <div className="banner row-between">
           <div>
-            <strong>🤝 Direct Peer Invite Detected:</strong>{' '}
-            {incomingInvite.label ? `${incomingInvite.label} ` : ''}
+            <strong>🤝 Direct Peer Invite:</strong> {incomingInvite.label ? `${incomingInvite.label} ` : ''}
             <code className="mono">{shortKey(incomingInvite.pubkeyHex)}</code>
           </div>
           <div className="pill-row">
@@ -803,13 +974,24 @@ export default function App() {
               </button>
             </div>
             <p className="muted">
-              Only the coarse geohash (<code className="mono">{computedGeohash}</code>, ~4.9km) is broadcast publicly. Your
-              exact pickup address is <strong>NIP-44 v2 encrypted</strong> strictly to the provider you accept.
+              {t.privacyHintPrefix} (<code className="mono">{computedGeohash}</code>) {t.privacyHintSuffix}
             </p>
             <form className="form-grid" onSubmit={handlePublishIntent}>
+              <MapPicker
+                lat={Number.isFinite(numericLat) ? numericLat : -34.5889}
+                lng={Number.isFinite(numericLng) ? numericLng : -58.4305}
+                geohash={computedGeohash}
+                onSelect={(lat, lng) => {
+                  setReqLat(String(lat));
+                  setReqLng(String(lng));
+                }}
+                legendPublic={t.mapPublic}
+                legendPrivate={t.mapPrivate}
+              />
+
               <div className="form-row">
                 <label>
-                  Category
+                  {t.category}
                   <select value={reqCategory} onChange={(e) => setReqCategory(e.target.value as ServiceCategory)}>
                     {ALL_CATEGORIES.map((c) => (
                       <option key={c} value={c}>
@@ -819,7 +1001,7 @@ export default function App() {
                   </select>
                 </label>
                 <label>
-                  Suggested Price &amp; Currency
+                  {t.suggestedPrice}
                   <div className="form-row">
                     <input value={reqAmount} onChange={(e) => setReqAmount(e.target.value)} />
                     <input value={reqCurrency} onChange={(e) => setReqCurrency(e.target.value)} />
@@ -827,46 +1009,36 @@ export default function App() {
                 </label>
               </div>
               <label>
-                Public Title
+                {t.publicTitle}
                 <input value={reqTitle} onChange={(e) => setReqTitle(e.target.value)} required />
               </label>
               <label>
-                Public Notes
+                {t.publicNotes}
                 <input value={reqDesc} onChange={(e) => setReqDesc(e.target.value)} />
               </label>
               <div className="form-row">
                 <label>
-                  Coarse Zone Origin (Public)
+                  {t.coarseOrigin}
                   <input value={reqOrigin} onChange={(e) => setReqOrigin(e.target.value)} />
                 </label>
                 <label>
-                  Coarse Destination (Public)
+                  {t.coarseDest}
                   <input value={reqDest} onChange={(e) => setReqDest(e.target.value)} />
                 </label>
               </div>
               <div className="form-row">
                 <label>
-                  Latitude (coarse geohash)
-                  <input value={reqLat} onChange={(e) => setReqLat(e.target.value)} />
-                </label>
-                <label>
-                  Longitude (coarse geohash)
-                  <input value={reqLng} onChange={(e) => setReqLng(e.target.value)} />
-                </label>
-              </div>
-              <div className="form-row">
-                <label>
-                  🔒 Exact Pickup (Encrypted ONLY on accept)
+                  🔒 {t.exactPickup}
                   <input value={reqExactPickup} onChange={(e) => setReqExactPickup(e.target.value)} />
                 </label>
                 <label>
-                  🔒 Exact Dropoff (Encrypted ONLY on accept)
+                  🔒 {t.exactDropoff}
                   <input value={reqExactDropoff} onChange={(e) => setReqExactDropoff(e.target.value)} />
                 </label>
               </div>
               <div>
                 <div className="muted" style={{ marginBottom: 6 }}>
-                  Accepted Payment Rails (Payment-Agnostic)
+                  {t.paymentRails}
                 </div>
                 <div className="checkbox-row">
                   {ALL_PAYMENTS.map((pm) => (
@@ -890,29 +1062,47 @@ export default function App() {
           <section className="card">
             <h2>{t.activeIntents}</h2>
             <div className="item-list">
-              {intents.length === 0 && (
-                <p className="muted">
-                  No intents yet. Publish one on the left or click <strong>{t.seedDemo}</strong> above!
-                </p>
-              )}
+              {intents.length === 0 && <p className="muted">{t.noIntents}</p>}
               {intents.map((intent) => {
                 const intentOffers = offers.filter((o) => o.intentId === intent.intentId);
                 const accepted = decryptedAcceptances.get(intent.intentId);
                 const acceptedOffer = intentOffers.find((o) => o.offerEventId === accepted?.offerEventId);
                 const intentMsgs = decryptedMessages.filter((m) => m.intentId === intent.intentId);
+                const statusBadge =
+                  intent.status === 'matched'
+                    ? 'green'
+                    : intent.status === 'cancelled'
+                      ? 'red'
+                      : intent.status === 'completed'
+                        ? 'purple'
+                        : 'accent';
 
                 return (
                   <div key={intent.eventId} className="item-box">
                     <div className="row-between">
                       <strong>{intent.title}</strong>
-                      <span className="pill accent">
-                        {intent.category} · geo:{intent.geohash}
-                      </span>
+                      <div className="pill-row">
+                        <span className={`pill ${statusBadge}`}>{intent.status}</span>
+                        <span className="pill accent">
+                          {intent.category} · geo:{intent.geohash}
+                        </span>
+                      </div>
                     </div>
                     <p className="muted" style={{ margin: '4px 0 8px' }}>
-                      {intent.description} · Suggested: {intent.suggestedAmount ?? '—'} {intent.currency} · By{' '}
+                      {intent.description} · {intent.suggestedAmount ?? '—'} {intent.currency} ·{' '}
                       <span className="mono">{shortKey(intent.requesterPubkey)}</span>
                     </p>
+
+                    {intent.requesterPubkey === activePubkeyHex && intent.status === 'open' && (
+                      <div style={{ marginBottom: 8 }}>
+                        <button
+                          className="btn red"
+                          onClick={() => handleUpdateIntentStatus(intent, 'cancelled')}
+                        >
+                          {t.cancelIntent}
+                        </button>
+                      </div>
+                    )}
 
                     {accepted && (
                       <div className="encrypted-box">
@@ -928,10 +1118,22 @@ export default function App() {
                           Payment: {accepted.chosenPaymentMethod} · Provider: {shortKey(accepted.providerPubkey)}
                         </div>
                         {intentMsgs.length > 0 && (
-                          <div style={{ marginTop: 8 }}>
+                          <div style={{ marginTop: 8, display: 'grid', gap: 4 }}>
                             {intentMsgs.map((m) => (
                               <div key={m.eventId} className="muted">
-                                [{shortKey(m.senderPubkey)}]: {m.message}
+                                [{shortKey(m.senderPubkey)}]: {m.message}{' '}
+                                {m.paymentHandle && (
+                                  <button
+                                    className="chip-toggle on"
+                                    style={{ marginLeft: 6 }}
+                                    onClick={() => {
+                                      navigator.clipboard?.writeText(m.paymentHandle!).catch(() => {});
+                                      setNotice(`Copied payment handle: ${m.paymentHandle}`);
+                                    }}
+                                  >
+                                    Copy
+                                  </button>
+                                )}
                               </div>
                             ))}
                           </div>
@@ -948,13 +1150,13 @@ export default function App() {
                             onClick={() =>
                               handleSendChat(
                                 intent.intentId,
-                                keyPair.publicKeyHex === accepted.requesterPubkey
+                                activePubkeyHex === accepted.requesterPubkey
                                   ? accepted.providerPubkey
                                   : accepted.requesterPubkey,
                               )
                             }
                           >
-                            Send
+                            {t.send}
                           </button>
                         </div>
                         {acceptedOffer && (
@@ -981,19 +1183,29 @@ export default function App() {
                                 handleSignReceipt(
                                   intent,
                                   acceptedOffer,
-                                  keyPair.publicKeyHex === intent.requesterPubkey ? 'requester' : 'provider',
+                                  activePubkeyHex === intent.requesterPubkey ? 'requester' : 'provider',
                                 )
                               }
                             >
-                              Co-Sign Receipt
+                              {t.cosignReceipt}
                             </button>
                           </div>
                         )}
                       </div>
                     )}
 
+                    {/* Incoming Circle Referrals */}
+                    {intentMsgs
+                      .filter((m) => m.kind === 'referral' && m.referredPubkey)
+                      .map((ref) => (
+                        <div key={ref.eventId} className="encrypted-box">
+                          <strong>🤝 Trusted Circle Referral:</strong> {ref.message} (
+                          <code className="mono">{shortKey(ref.referredPubkey!)}</code>)
+                        </div>
+                      ))}
+
                     <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
-                      {intentOffers.length === 0 && <div className="muted">Waiting for provider offers...</div>}
+                      {intentOffers.length === 0 && <div className="muted">{t.waitingOffers}</div>}
                       {intentOffers.map((offer) => {
                         const rep = wot.reputations.get(offer.providerPubkey);
                         const profile = profiles.get(offer.providerPubkey);
@@ -1028,12 +1240,12 @@ export default function App() {
                               )}
                               {isSybil && (
                                 <span className="pill red">
-                                  ⚠ SYBIL WARNING ({rep.outsideWotReceiptCount} unverified outside-WoT receipts)
+                                  ⚠ SYBIL WARNING ({rep.outsideWotReceiptCount} outside-WoT receipts)
                                 </span>
                               )}
                             </div>
                             {offer.note && <div className="muted">{offer.note}</div>}
-                            {intent.requesterPubkey === keyPair.publicKeyHex && !accepted && (
+                            {intent.requesterPubkey === activePubkeyHex && !accepted && intent.status === 'open' && (
                               <div style={{ marginTop: 8 }}>
                                 <button className="btn" onClick={() => handleAcceptOffer(intent, offer)}>
                                   {t.acceptBtn}
@@ -1055,22 +1267,19 @@ export default function App() {
       {tab === 'provide' && (
         <div className="grid-2">
           <section className="card">
-            <h2>Your Sovereign Provider Profile (0% Cut)</h2>
-            <p className="muted">
-              Switch to <strong>Persona: Provider (B)</strong> in the top bar (or open a second device/tab) to quote live
-              over real Nostr WebSocket relays!
-            </p>
+            <h2>{t.providerHeading}</h2>
+            <p className="muted">{t.providerHint}</p>
             <form className="form-grid" onSubmit={handlePublishProfile}>
               <label>
-                Display Name
+                {t.displayName}
                 <input value={provName} onChange={(e) => setProvName(e.target.value)} required />
               </label>
               <label>
-                Vehicle / Specialty
+                {t.vehicleSpecialty}
                 <input value={provVehicle} onChange={(e) => setProvVehicle(e.target.value)} />
               </label>
               <label>
-                Bio
+                {t.bio}
                 <textarea value={provBio} onChange={(e) => setProvBio(e.target.value)} />
               </label>
               <div className="checkbox-row">
@@ -1086,13 +1295,13 @@ export default function App() {
                 ))}
               </div>
               <button type="submit" className="btn">
-                Broadcast Online Availability (Kind 38400)
+                {t.broadcastProfile}
               </button>
             </form>
           </section>
 
           <section className="card">
-            <h2>Open Local Requests — Quote Directly</h2>
+            <h2>{t.openRequests}</h2>
             <div className="item-list">
               {intents.map((intent) => {
                 const accepted = decryptedAcceptances.get(intent.intentId);
@@ -1100,38 +1309,65 @@ export default function App() {
                   <div key={intent.eventId} className="item-box">
                     <div className="row-between">
                       <strong>{intent.title}</strong>
-                      <span className="pill accent">geo:{intent.geohash}</span>
+                      <div className="pill-row">
+                        <span className="pill">{intent.status}</span>
+                        <span className="pill accent">geo:{intent.geohash}</span>
+                      </div>
                     </div>
                     <div className="muted" style={{ margin: '4px 0 8px' }}>
-                      {intent.coarseOrigin} {intent.coarseDestination ? `→ ${intent.coarseDestination}` : ''} · Suggested{' '}
+                      {intent.coarseOrigin} {intent.coarseDestination ? `→ ${intent.coarseDestination}` : ''} ·{' '}
                       {intent.suggestedAmount ?? '—'} {intent.currency}
                     </div>
-                    {accepted && accepted.providerPubkey === keyPair.publicKeyHex ? (
+                    {accepted && accepted.providerPubkey === activePubkeyHex ? (
                       <div className="encrypted-box">
                         <strong>🔓 Accepted! Decrypted Exact Pickup:</strong> {accepted.exactPickup.address} (PIN{' '}
                         <strong>{accepted.pickupPin}</strong>)
                         <div className="pill-row" style={{ marginTop: 8 }}>
                           <button
                             className="btn secondary"
-                            onClick={() => handleSendChat(intent.intentId, accepted.requesterPubkey, 'en_route')}
+                            onClick={() =>
+                              handleSendChat(intent.intentId, accepted.requesterPubkey, { status: 'en_route' })
+                            }
                           >
                             En Route
                           </button>
                           <button
                             className="btn secondary"
-                            onClick={() => handleSendChat(intent.intentId, accepted.requesterPubkey, 'arrived')}
+                            onClick={() =>
+                              handleSendChat(intent.intentId, accepted.requesterPubkey, { status: 'arrived' })
+                            }
                           >
                             Arrived
                           </button>
                           <button
                             className="btn green"
-                            onClick={() => handleSendChat(intent.intentId, accepted.requesterPubkey, 'completed')}
+                            onClick={() =>
+                              handleSendChat(intent.intentId, accepted.requesterPubkey, { status: 'completed' })
+                            }
                           >
-                            Mark Completed
+                            Completed
+                          </button>
+                        </div>
+                        <div className="row-between" style={{ marginTop: 8 }}>
+                          <input
+                            placeholder={t.paymentHandlePlaceholder}
+                            value={paymentHandle}
+                            onChange={(e) => setPaymentHandle(e.target.value)}
+                            style={{ flex: 1 }}
+                          />
+                          <button
+                            className="btn secondary"
+                            onClick={() =>
+                              handleSendChat(intent.intentId, accepted.requesterPubkey, {
+                                paymentHandleText: paymentHandle,
+                              })
+                            }
+                          >
+                            {t.sendPaymentInfo}
                           </button>
                         </div>
                       </div>
-                    ) : (
+                    ) : intent.status === 'open' ? (
                       <div className="form-grid">
                         <div className="form-row">
                           <input
@@ -1151,9 +1387,38 @@ export default function App() {
                           onChange={(e) => setOfferNotes({ ...offerNotes, [intent.intentId]: e.target.value })}
                         />
                         <button className="btn" onClick={() => handleSubmitOffer(intent)}>
-                          Send Direct Offer (Kind 38402)
+                          {t.sendOffer}
                         </button>
+                        {myDirectCircle.length > 0 && (
+                          <div className="row-between">
+                            <select
+                              value={referralTarget[intent.intentId] ?? myDirectCircle[0].targetPubkey}
+                              onChange={(e) =>
+                                setReferralTarget({ ...referralTarget, [intent.intentId]: e.target.value })
+                              }
+                              style={{ flex: 1 }}
+                            >
+                              {myDirectCircle.map((v) => (
+                                <option key={v.targetPubkey} value={v.targetPubkey}>
+                                  {profiles.get(v.targetPubkey)?.name ?? shortKey(v.targetPubkey)} ({v.relation})
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              className="btn secondary"
+                              onClick={() =>
+                                handleSendChat(intent.intentId, intent.requesterPubkey, {
+                                  referredPubkey: referralTarget[intent.intentId] ?? myDirectCircle[0].targetPubkey,
+                                })
+                              }
+                            >
+                              {t.forwardCircle}
+                            </button>
+                          </div>
+                        )}
                       </div>
+                    ) : (
+                      <div className="muted">Intent is {intent.status}.</div>
                     )}
                   </div>
                 );
@@ -1166,12 +1431,12 @@ export default function App() {
       {tab === 'wot' && (
         <div className="grid-2">
           <section className="card">
-            <h2>Your Sovereign Identity &amp; Scannable QR Invite</h2>
+            <h2>{t.identityQrHeading}</h2>
             <div className="item-box" style={{ marginBottom: 12 }}>
               <div className="row-between" style={{ alignItems: 'flex-start' }}>
                 <div style={{ flex: 1, minWidth: 200 }}>
                   <div className="muted" style={{ marginBottom: 6 }}>
-                    Show this QR code to a rider/client to break free from platforms on Day 1:
+                    {t.qrHelp}
                   </div>
                   <div className="pill-row" style={{ marginBottom: 8 }}>
                     <button
@@ -1183,9 +1448,36 @@ export default function App() {
                     >
                       {t.copyInvite}
                     </button>
+                    {nip07Signer ? (
+                      <button className="btn secondary" onClick={() => setNip07Signer(null)}>
+                        {t.disconnectNip07}
+                      </button>
+                    ) : (
+                      <button className="btn secondary" onClick={handleConnectNip07}>
+                        {t.connectNip07}
+                      </button>
+                    )}
                   </div>
+                  {activeSigner.kind === 'local' && (
+                    <div className="pill-row" style={{ marginBottom: 8 }}>
+                      <button className="btn secondary" onClick={() => setShowNsec(!showNsec)}>
+                        {showNsec ? t.hideNsec : t.revealNsec}
+                      </button>
+                      <button className="btn secondary" onClick={handleDownloadKeyBackup}>
+                        {t.downloadBackup}
+                      </button>
+                    </div>
+                  )}
+                  {showNsec && activeSigner.kind === 'local' && (
+                    <div className="item-box warn" style={{ marginBottom: 8, wordBreak: 'break-all' }}>
+                      <div className="muted">Private key (NEVER share):</div>
+                      <code className="mono" style={{ fontSize: '0.72rem' }}>
+                        {localKeyPair.nsec}
+                      </code>
+                    </div>
+                  )}
                   <div className="muted" style={{ fontSize: '0.72rem', wordBreak: 'break-all' }}>
-                    <code className="mono">{buildDirectoInviteUri(keyPair.publicKeyHex, relays)}</code>
+                    <code className="mono">{buildDirectoInviteUri(activePubkeyHex, relays)}</code>
                   </div>
                 </div>
                 {qrSvg && (
@@ -1204,7 +1496,7 @@ export default function App() {
             </div>
 
             <form className="form-grid" onSubmit={handleVouch}>
-              <h3>Vouch for a Trusted Peer (Kind 38406)</h3>
+              <h3>{t.vouchHeading}</h3>
               <label>
                 Peer npub, hex pubkey, or directo:// URI
                 <input
@@ -1235,13 +1527,13 @@ export default function App() {
                 <input value={vouchNote} onChange={(e) => setVouchNote(e.target.value)} />
               </label>
               <button type="submit" className="btn">
-                Sign &amp; Publish Vouch
+                {t.vouchBtn}
               </button>
             </form>
 
             <hr style={{ borderColor: 'var(--border)', margin: '16px 0' }} />
 
-            <h3>Relays &amp; Key Portability</h3>
+            <h3>{t.relaysHeading}</h3>
             <div className="form-grid">
               <div className="pill-row">
                 {relays.map((r) => (
@@ -1299,10 +1591,10 @@ export default function App() {
           </section>
 
           <section className="card">
-            <h2>Web-of-Trust Graph &amp; Portable Reputation Passport</h2>
+            <h2>{t.wotHeading}</h2>
             <div className="item-list" style={{ marginBottom: 14 }}>
               {Array.from(wot.reputations.values())
-                .filter((r) => r.pubkey !== keyPair.publicKeyHex)
+                .filter((r) => r.pubkey !== activePubkeyHex)
                 .map((r) => (
                   <div
                     key={r.pubkey}
@@ -1326,13 +1618,13 @@ export default function App() {
                 ))}
             </div>
 
-            <h3>Portable Reputation Passport (Offline Cryptographic Proof)</h3>
+            <h3>{t.passportHeading}</h3>
             <div className="pill-row" style={{ marginBottom: 8 }}>
               <button className="btn" onClick={handleExportPassport}>
-                Export My Passport
+                {t.exportPassport}
               </button>
               <button className="btn secondary" onClick={handleVerifyPassport}>
-                Verify Passport JSON Offline
+                {t.verifyPassport}
               </button>
             </div>
             <textarea
@@ -1349,11 +1641,8 @@ export default function App() {
 
       {tab === 'wire' && (
         <section className="card">
-          <h2>Live Signed Nostr Events (Zero Central Backend)</h2>
-          <p className="muted">
-            Every event below is independently verified with BIP-340 Schnorr signatures. Notice that Kind{' '}
-            <code>38403</code> (Acceptance) and <code>38404</code> (Chat) carry opaque NIP-44 v2 ciphertext on the wire.
-          </p>
+          <h2>{t.wireHeading}</h2>
+          <p className="muted">{t.wireHelp}</p>
           <div className="item-list">
             {allEvents.map((ev) => (
               <div key={ev.id} className="wire-event">

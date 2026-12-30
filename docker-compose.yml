@@ -1,0 +1,16 @@
+services:
+  directo-relay:
+    build: .
+    container_name: directo-relay
+    restart: unless-stopped
+    ports:
+      - "7777:7777"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "7777"
+      DIRECTO_DATA: "/data/relay.jsonl"
+    volumes:
+      - directo-relay-data:/data
+
+volumes:
+  directo-relay-data:

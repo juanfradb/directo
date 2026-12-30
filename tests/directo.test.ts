@@ -7,8 +7,13 @@ import {
   buildDirectoInviteUri,
   computeWebOfTrust,
   createAcceptanceEvent,
+  createAcceptanceEventAsync,
   createCoordinationMessageEvent,
+  createCoordinationMessageEventAsync,
   createIntentEvent,
+  createIntentStatusUpdateEvent,
+  createLocalSigner,
+  createNip07Signer,
   createOfferEvent,
   createProviderProfileEvent,
   createReceiptEvent,
@@ -17,7 +22,9 @@ import {
   decodeNpub,
   decodeNsec,
   decryptAcceptance,
+  decryptAcceptanceAsync,
   decryptCoordinationMessage,
+  decryptCoordinationMessageAsync,
   encodeGeohash,
   encodeNpub,
   encodeNsec,
@@ -35,6 +42,7 @@ import {
   signEvent,
   verifyEvent,
   verifyReputationPassport,
+  type Nip07Provider,
   type NostrEvent,
   type WebSocketConstructor,
 } from '@directo/core';
@@ -385,5 +393,135 @@ describe('End-to-End Live P2P Coordination over Sovereign Nostr Relay', () => {
     const restarted = new DirectoRelay({ port: 0, host: '127.0.0.1', storagePath });
     expect(restarted.eventCount).toBe(countBefore);
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('supports NIP-07 external signers, intent lifecycle replacement, encrypted referrals, and payment handles', async () => {
+    const relay = new DirectoRelay({ port: 0, host: '127.0.0.1' });
+    const url = await relay.start();
+
+    const riderKeys = generateKeyPair();
+    const driverKeys = generateKeyPair();
+    const referredDriver = generateKeyPair();
+
+    // Mock a real NIP-07 browser extension backed by riderKeys
+    const mockNip07: Nip07Provider = {
+      async getPublicKey() {
+        return riderKeys.publicKeyHex;
+      },
+      async signEvent(ev) {
+        return signEvent(ev, riderKeys.privateKeyHex);
+      },
+      nip44: {
+        async encrypt(pubkey, plaintext) {
+          return nip44Encrypt(plaintext, riderKeys.privateKeyHex, pubkey);
+        },
+        async decrypt(pubkey, ciphertext) {
+          return nip44Decrypt(ciphertext, riderKeys.privateKeyHex, pubkey);
+        },
+      },
+    };
+
+    const riderSigner = await createNip07Signer(mockNip07);
+    const driverSigner = createLocalSigner(driverKeys.privateKeyHex);
+
+    const geo = encodeGeohash(-34.5889, -58.4305, 5);
+    const openIntent = createIntentEvent(
+      {
+        category: 'ride',
+        geohash: geo,
+        title: 'Belgrano → Aeroparque',
+        description: 'Direct ride',
+        coarseOrigin: 'Belgrano',
+        currency: 'ARS',
+        paymentMethods: ['lightning', 'bank_transfer'],
+      },
+      riderKeys.privateKeyHex,
+    );
+    const parsedOpen = parseIntent(openIntent)!;
+
+    // Lifecycle update replaces the open intent with status=matched
+    const matchedIntent = createIntentStatusUpdateEvent(parsedOpen, 'matched', riderKeys.privateKeyHex);
+    const pool = new RelayPool([url], WebSocket as unknown as WebSocketConstructor);
+    await pool.waitUntilConnected();
+    await pool.publish(openIntent);
+    await pool.publish(matchedIntent);
+
+    const queried = relay.query([{ kinds: [38401], authors: [riderKeys.publicKeyHex] }]);
+    expect(queried).toHaveLength(1);
+    expect(parseIntent(queried[0])?.status).toBe('matched');
+
+    // Async NIP-07 acceptance + decryption by local driver signer
+    const acceptEv = await createAcceptanceEventAsync(
+      {
+        intentId: parsedOpen.intentId,
+        offerEventId: 'offer-abc',
+        providerPubkey: driverKeys.publicKeyHex,
+        exactPickup: { address: 'Cabildo 2100' },
+        pickupPin: '9912',
+        chosenPaymentMethod: 'lightning',
+      },
+      riderSigner,
+    );
+    const decoded = await decryptAcceptanceAsync(acceptEv, driverSigner);
+    expect(decoded?.exactPickup.address).toBe('Cabildo 2100');
+    expect(decoded?.pickupPin).toBe('9912');
+
+    // Encrypted Circle Referral & Payment Handle
+    const referralEv = await createCoordinationMessageEventAsync(
+      {
+        intentId: parsedOpen.intentId,
+        kind: 'referral',
+        referredPubkey: referredDriver.publicKeyHex,
+        referredName: 'Carlos (Cooperativa)',
+        message: 'Estoy ocupado, te paso con Carlos de mi círculo.',
+      },
+      riderKeys.publicKeyHex,
+      driverSigner,
+    );
+    const decodedRef = await decryptCoordinationMessageAsync(referralEv, riderSigner);
+    expect(decodedRef?.kind).toBe('referral');
+    expect(decodedRef?.referredPubkey).toBe(referredDriver.publicKeyHex);
+
+    const payEv = await createCoordinationMessageEventAsync(
+      {
+        intentId: parsedOpen.intentId,
+        kind: 'payment_info',
+        paymentRail: 'lightning',
+        paymentHandle: 'martin@directo.cash',
+        message: 'Lightning address',
+      },
+      riderKeys.publicKeyHex,
+      driverSigner,
+    );
+    const decodedPay = await decryptCoordinationMessageAsync(payEv, riderSigner);
+    expect(decodedPay?.paymentHandle).toBe('martin@directo.cash');
+
+    pool.close();
+    await relay.stop();
+  });
+
+  it('enforces per-client rate limiting on sovereign relays', async () => {
+    const relay = new DirectoRelay({ port: 0, host: '127.0.0.1', maxEventsPerMinutePerClient: 2 });
+    const url = await relay.start();
+    const kp = generateKeyPair();
+    const pool = new RelayPool([url], WebSocket as unknown as WebSocketConstructor);
+    await pool.waitUntilConnected();
+
+    const r1 = await pool.publish(
+      signEvent({ kind: 38402, created_at: Math.floor(Date.now() / 1000), tags: [['t', 'docp-1']], content: '1' }, kp.privateKeyHex),
+    );
+    const r2 = await pool.publish(
+      signEvent({ kind: 38402, created_at: Math.floor(Date.now() / 1000), tags: [['t', 'docp-1']], content: '2' }, kp.privateKeyHex),
+    );
+    const r3 = await pool.publish(
+      signEvent({ kind: 38402, created_at: Math.floor(Date.now() / 1000), tags: [['t', 'docp-1']], content: '3' }, kp.privateKeyHex),
+    );
+
+    expect(r1[url]).toBe(true);
+    expect(r2[url]).toBe(true);
+    expect(r3[url]).toBe(false);
+
+    pool.close();
+    await relay.stop();
   });
 });

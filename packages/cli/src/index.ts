@@ -45,6 +45,7 @@ Usage:
   directo keygen                                      Generate a sovereign Nostr identity (npub/nsec)
   directo relay [--port 7777] [--host 127.0.0.1]      Start a sovereign local/community Nostr relay
   directo demo                                        Run a live multi-peer cryptographic demo over WebSockets
+  directo probe-relays [wss://...]                    Live-test Nostr relays for DOCP-1 publish & query roundtrip
   directo invite <npub|hex|uri> [--relay ws://...]    Create or parse a sovereign directo:// invite URI
   directo verify-passport <passport.json>             Verify a Portable Reputation Passport offline
 `);
@@ -320,6 +321,78 @@ async function main(): Promise<void> {
 
   if (cmd === 'demo') {
     await runDemo();
+    return;
+  }
+
+  if (cmd === 'probe-relays') {
+    const targets = args.length
+      ? args
+      : ['wss://nostr.bitcoiner.social', 'wss://relay.damus.io', 'wss://relay.primal.net', 'wss://nos.lol'];
+    const kp = generateKeyPair();
+    const probeEv = createIntentEvent(
+      {
+        category: 'ride',
+        geohash: '69y7n',
+        title: 'DOCP-1 relay connectivity probe',
+        description: 'Auto-expiring connectivity check',
+        coarseOrigin: 'Probe',
+        currency: 'USD',
+        paymentMethods: ['cash'],
+        expiresInSeconds: 60,
+      },
+      kp.privateKeyHex,
+    );
+    const results = await Promise.all(
+      targets.map(
+        (url) =>
+          new Promise<{ url: string; ok: boolean; ms: number; status: string }>((resolve) => {
+            const start = Date.now();
+            let settled = false;
+            const done = (ok: boolean, status: string) => {
+              if (!settled) {
+                settled = true;
+                try {
+                  ws.close();
+                } catch {}
+                resolve({ url, ok, ms: Date.now() - start, status });
+              }
+            };
+            const timer = setTimeout(() => done(false, 'timeout'), 7000);
+            const ws = new WebSocket(url);
+            ws.on('error', (err) => {
+              clearTimeout(timer);
+              done(false, `error: ${err.message}`);
+            });
+            ws.on('open', () => ws.send(JSON.stringify(['EVENT', probeEv])));
+            ws.on('message', (raw) => {
+              try {
+                const msg = JSON.parse(raw.toString()) as unknown[];
+                if (msg[0] === 'OK' && msg[1] === probeEv.id) {
+                  if (!msg[2]) {
+                    clearTimeout(timer);
+                    done(false, `rejected: ${String(msg[3] ?? '')}`);
+                  } else {
+                    ws.send(
+                      JSON.stringify([
+                        'REQ',
+                        'probe',
+                        { kinds: [DOCP_KINDS.INTENT], '#t': ['docp-1'], authors: [kp.publicKeyHex], limit: 2 },
+                      ]),
+                    );
+                  }
+                } else if (msg[0] === 'EVENT' && msg[1] === 'probe' && (msg[2] as NostrEvent)?.id === probeEv.id) {
+                  clearTimeout(timer);
+                  done(true, 'roundtrip_verified');
+                } else if (msg[0] === 'EOSE' && msg[1] === 'probe') {
+                  clearTimeout(timer);
+                  done(false, 'not_returned');
+                }
+              } catch {}
+            });
+          }),
+      ),
+    );
+    console.log(JSON.stringify(results, null, 2));
     return;
   }
 
